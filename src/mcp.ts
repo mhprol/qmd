@@ -19,8 +19,11 @@ import {
   DEFAULT_QUERY_MODEL,
   DEFAULT_RERANK_MODEL,
   DEFAULT_MULTI_GET_MAX_BYTES,
+  type Store,
 } from "./store.js";
 import type { RankedResult } from "./store.js";
+import { SocketTransport } from "./transport.js";
+import { unlinkSync } from "node:fs";
 
 // =============================================================================
 // Types for structured content
@@ -85,18 +88,14 @@ function addLineNumbers(text: string, startLine: number = 1): string {
 }
 
 // =============================================================================
-// MCP Server
+// MCP Server Logic
 // =============================================================================
 
-export async function startMcpServer(): Promise<void> {
-  // Open database once at startup - keep it open for the lifetime of the server
-  const store = createStore();
-
-  const server = new McpServer({
-    name: "qmd",
-    version: "1.0.0",
-  });
-
+/**
+ * Register all tools, resources, and prompts on the MCP server instance.
+ * Shared logic for both Stdio and Socket servers.
+ */
+function registerMcpFeatures(server: McpServer, store: Store) {
   // ---------------------------------------------------------------------------
   // Resource: qmd://{path} - read-only access to documents by path
   // Note: No list() - documents are discovered via search tools
@@ -609,13 +608,84 @@ You can also access documents directly via the \`qmd://\` URI scheme:
       };
     }
   );
+}
 
-  // ---------------------------------------------------------------------------
-  // Connect via stdio
-  // ---------------------------------------------------------------------------
+// =============================================================================
+// Server Startup
+// =============================================================================
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+export async function startMcpServer(args: { socketPath?: string } = {}): Promise<void> {
+  // Open database once at startup - keep it open for the lifetime of the server
+  const store = createStore();
+
+  if (args.socketPath) {
+    // ---------------------------------------------------------------------------
+    // Connect via Unix Socket
+    // ---------------------------------------------------------------------------
+    const socketPath = args.socketPath;
+
+    // Remove existing socket file if it exists
+    try { unlinkSync(socketPath); } catch {}
+
+    const unixServer = Bun.listen({
+      unix: socketPath,
+      socket: {
+        open(socket) {
+          // Create a new MCP server session for this connection
+          const server = new McpServer({
+            name: "qmd",
+            version: "1.0.0",
+          });
+
+          registerMcpFeatures(server, store);
+
+          // Create transport and attach to socket data
+          const transport = new SocketTransport(socket);
+          socket.data = { transport };
+
+          server.connect(transport).catch(err => {
+            console.error("MCP Server connection error:", err);
+            socket.end();
+          });
+        },
+        data(socket, data) {
+          if (socket.data?.transport) {
+            socket.data.transport.handleData(data);
+          }
+        },
+        close(socket) {
+          if (socket.data?.transport) {
+            socket.data.transport.handleClose();
+          }
+        },
+        error(socket, error) {
+          console.error("Socket error:", error);
+          if (socket.data?.transport) {
+            socket.data.transport.handleError(error);
+          }
+        }
+      }
+    });
+
+    console.error(`QMD MCP server listening on ${socketPath}`);
+
+    // Keep process alive
+    // Bun.listen keeps process alive as long as server is active
+  } else {
+    // ---------------------------------------------------------------------------
+    // Connect via stdio (default)
+    // ---------------------------------------------------------------------------
+
+    const server = new McpServer({
+      name: "qmd",
+      version: "1.0.0",
+    });
+
+    registerMcpFeatures(server, store);
+
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+  }
 
   // Note: Database stays open - it will be closed when the process exits
 }

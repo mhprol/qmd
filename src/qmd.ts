@@ -84,6 +84,7 @@ import {
   listAllContexts,
   setConfigIndexName,
 } from "./collections.js";
+import { SocketTransport } from "./transport.js";
 
 // Enable production mode - allows using default database path
 // Tests must set INDEX_PATH or use createStore() with explicit path
@@ -1797,7 +1798,8 @@ function addLineNumbers(text: string, startLine: number = 1): string {
   return lines.map((line, i) => `${startLine + i}: ${line}`).join('\n');
 }
 
-function outputResults(results: { file: string; displayPath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
+// Relaxed type for results to allow optional body (as from MCP)
+function outputResults(results: { file: string; displayPath: string; title: string; body?: string; snippet?: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
   const filtered = results.filter(r => r.score >= opts.minScore).slice(0, opts.limit);
 
   if (filtered.length === 0) {
@@ -1813,10 +1815,15 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     const output = filtered.map(row => {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
       let body = opts.full ? row.body : undefined;
-      let snippet = !opts.full ? extractSnippet(row.body, query, 300, row.chunkPos).snippet : undefined;
+      // Use existing snippet if body is missing
+      let snippet = !opts.full
+        ? (row.body ? extractSnippet(row.body, query, 300, row.chunkPos).snippet : row.snippet)
+        : undefined;
+
       if (opts.lineNumbers) {
         if (body) body = addLineNumbers(body);
-        if (snippet) snippet = addLineNumbers(snippet);
+        // Only add line numbers if snippet doesn't have them or we extracted it fresh
+        if (snippet && row.body) snippet = addLineNumbers(snippet);
       }
       return {
         ...(docid && { docid: `#${docid}` }),
@@ -1840,7 +1847,21 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     for (let i = 0; i < filtered.length; i++) {
       const row = filtered[i];
       if (!row) continue;
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
+
+      let line = 0;
+      let snippet = "";
+
+      if (row.body) {
+        const extracted = extractSnippet(row.body, query, 500, row.chunkPos);
+        line = extracted.line;
+        snippet = extracted.snippet;
+      } else if (row.snippet) {
+        snippet = row.snippet;
+        // Try to parse line from header if possible, or leave as 0
+        const match = snippet.match(/^@@ -(\d+),/);
+        if (match && match[1]) line = parseInt(match[1], 10);
+      }
+
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
 
       // Line 1: filepath with docid
@@ -1868,7 +1889,9 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       console.log();
 
       // Snippet with highlighting (diff-style header included)
-      let displaySnippet = opts.lineNumbers ? addLineNumbers(snippet, line) : snippet;
+      // Note: If using MCP warm mode, snippet might already have line numbers.
+      // We only add them if we extracted it locally from body.
+      let displaySnippet = (opts.lineNumbers && row.body) ? addLineNumbers(snippet, line) : snippet;
       const highlighted = highlightTerms(displaySnippet, query);
       console.log(highlighted);
 
@@ -1881,8 +1904,14 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       if (!row) continue;
       const heading = row.title || row.displayPath;
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : undefined);
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
-      if (opts.lineNumbers) {
+      let content = "";
+      if (opts.full && row.body) {
+        content = row.body;
+      } else {
+        content = row.body ? extractSnippet(row.body, query, 500, row.chunkPos).snippet : (row.snippet || "");
+      }
+
+      if (opts.lineNumbers && row.body) {
         content = addLineNumbers(content);
       }
       const docidLine = docid ? `**docid:** \`#${docid}\`\n` : "";
@@ -1894,8 +1923,13 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       const titleAttr = row.title ? ` title="${row.title.replace(/"/g, '&quot;')}"` : "";
       const contextAttr = row.context ? ` context="${row.context.replace(/"/g, '&quot;')}"` : "";
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
-      let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
-      if (opts.lineNumbers) {
+      let content = "";
+      if (opts.full && row.body) {
+        content = row.body;
+      } else {
+        content = row.body ? extractSnippet(row.body, query, 500, row.chunkPos).snippet : (row.snippet || "");
+      }
+      if (opts.lineNumbers && row.body) {
         content = addLineNumbers(content);
       }
       console.log(`<file docid="#${docid}" name="${toQmdPath(row.displayPath)}"${titleAttr}${contextAttr}>\n${content}\n</file>\n`);
@@ -1904,9 +1938,21 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     // CSV format
     console.log("docid,score,file,title,context,line,snippet");
     for (const row of filtered) {
-      const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
-      let content = opts.full ? row.body : snippet;
-      if (opts.lineNumbers) {
+      let line = 0;
+      let snippet = "";
+
+      if (row.body) {
+        const extracted = extractSnippet(row.body, query, 500, row.chunkPos);
+        line = extracted.line;
+        snippet = extracted.snippet;
+      } else if (row.snippet) {
+        snippet = row.snippet;
+        const match = snippet.match(/^@@ -(\d+),/);
+        if (match && match[1]) line = parseInt(match[1], 10);
+      }
+
+      let content = opts.full ? (row.body || "") : snippet;
+      if (opts.lineNumbers && row.body) {
         content = addLineNumbers(content, line);
       }
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
@@ -2287,6 +2333,173 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
   }, { maxDuration: 10 * 60 * 1000, name: 'querySearch' });
 }
 
+function getSocketPath(override?: string): string {
+  if (override) return override;
+  if (process.env.QMD_SOCKET) return process.env.QMD_SOCKET;
+  const xdg = process.env.XDG_RUNTIME_DIR;
+  if (xdg) return `${xdg}/qmd.sock`;
+  return `/tmp/qmd.sock`;
+}
+
+async function runWarmCommand(command: string, query: string | undefined, args: string[], opts: OutputOptions & { values?: any }, socketPathOverride?: string): Promise<boolean> {
+  const socketPath = getSocketPath(socketPathOverride);
+
+  return new Promise((resolveResult) => {
+    let resolved = false;
+
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(socket) {
+          const transport = new SocketTransport(socket);
+          socket.data = { transport };
+
+          transport.onmessage = (msg: any) => {
+            if (msg.error) {
+              console.error("MCP Error:", msg.error.message);
+              process.exit(1);
+            }
+            if (msg.result) {
+              handleWarmResponse(command, msg.result, opts, query);
+              process.exit(0);
+            }
+          };
+
+          // Send request
+          const request = buildMcpRequest(command, query, args, opts);
+          transport.send(request);
+        },
+        data(socket, data) {
+          socket.data?.transport?.handleData(data);
+        },
+        error(socket, error) {
+          if (!resolved) {
+            resolved = true;
+            resolveResult(false); // Connection failed
+          } else {
+            console.error("Socket error:", error);
+            process.exit(1);
+          }
+        },
+        connectError(socket, error) {
+           if (!resolved) {
+            resolved = true;
+            resolveResult(false); // Connection failed
+          }
+        },
+        close(socket) {
+           if (!resolved) {
+             // Closed before we got response?
+             resolved = true;
+             resolveResult(false);
+           }
+        },
+      }
+    }).catch(() => {
+       if (!resolved) {
+         resolved = true;
+         resolveResult(false);
+       }
+    });
+  });
+}
+
+function buildMcpRequest(command: string, query: string | undefined, args: string[], opts: OutputOptions & { values?: any }): any {
+  // Map CLI command to MCP tool
+  let method = "tools/call";
+  let toolName = "";
+  let toolArgs: any = {};
+
+  if (command === "search") {
+    toolName = "search";
+    toolArgs = { query, limit: opts.limit, minScore: opts.minScore, collection: opts.collection };
+  } else if (command === "vsearch") {
+    toolName = "vsearch";
+    toolArgs = { query, limit: opts.limit, minScore: opts.minScore, collection: opts.collection };
+  } else if (command === "query") {
+    toolName = "query";
+    toolArgs = { query, limit: opts.limit, minScore: opts.minScore, collection: opts.collection };
+  } else if (command === "get") {
+    toolName = "get";
+    // Parse file argument similar to getDocument
+    let file = args[0] || "";
+    let fromLine: number | undefined = opts.values?.from ? parseInt(String(opts.values.from)) : undefined;
+    let maxLines: number | undefined = opts.values?.l ? parseInt(String(opts.values.l)) : undefined;
+
+    // Check for :line suffix
+    const colonMatch = file.match(/:(\d+)$/);
+    if (colonMatch && !fromLine) {
+        fromLine = parseInt(colonMatch[1]!, 10);
+        file = file.slice(0, -colonMatch[0]!.length);
+    }
+
+    toolArgs = { file, fromLine, maxLines, lineNumbers: opts.lineNumbers };
+  } else if (command === "multi-get") {
+    toolName = "multi_get";
+    toolArgs = {
+        pattern: args[0],
+        maxLines: opts.values?.l ? parseInt(String(opts.values.l)) : undefined,
+        maxBytes: opts.values?.["max-bytes"] ? parseInt(String(opts.values["max-bytes"])) : undefined,
+        lineNumbers: opts.lineNumbers
+    };
+  } else if (command === "status") {
+    toolName = "status";
+    toolArgs = {};
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    params: {
+      name: toolName,
+      arguments: toolArgs
+    }
+  };
+}
+
+function handleWarmResponse(command: string, result: any, opts: OutputOptions, query?: string): void {
+  // Parse content/structuredContent
+  const { content, structuredContent } = result;
+
+  if (result.isError) {
+    console.error(content[0]?.text || "Unknown error");
+    process.exit(1);
+  }
+
+  if (command === "search" || command === "vsearch" || command === "query") {
+    if (structuredContent && structuredContent.results) {
+        // Map MCP result (which has 'file' as display path) to outputResults expected format
+        const results = structuredContent.results.map((r: any) => ({
+            ...r,
+            displayPath: r.file,
+        }));
+        outputResults(results, query || "", opts);
+    } else {
+        console.log("No results found.");
+    }
+  } else if (command === "get" || command === "multi-get") {
+      // Print text content
+      if (content) {
+          for (const item of content) {
+              if (item.type === "text") {
+                  console.log(item.text);
+              } else if (item.type === "resource") {
+                  // For get/multi-get, we usually just want the body unless user asked for structured
+                  // If resource has text, print it.
+                  if (item.resource.text) {
+                      console.log(item.resource.text);
+                  }
+              }
+          }
+      }
+  } else if (command === "status") {
+      if (content && content[0] && content[0].type === "text") {
+          console.log(content[0].text);
+      }
+  }
+}
+
 // Parse CLI arguments using util.parseArgs
 function parseCLI() {
   const { values, positionals } = parseArgs({
@@ -2327,6 +2540,9 @@ function parseCLI() {
       from: { type: "string" },  // start line
       "max-bytes": { type: "string" },  // max bytes for multi-get
       "line-numbers": { type: "boolean" },  // add line numbers to output
+      // Warm options
+      warm: { type: "boolean" },
+      socket: { type: "string" },
     },
     allowPositionals: true,
     strict: false, // Allow unknown options to pass through
@@ -2390,10 +2606,12 @@ function showHelp(): void {
   console.log("  qmd search <query>            - Full-text search (BM25)");
   console.log("  qmd vsearch <query>           - Vector similarity search");
   console.log("  qmd query <query>             - Combined search with query expansion + reranking");
-  console.log("  qmd mcp                       - Start MCP server (for AI agent integration)");
+  console.log("  qmd mcp [--socket <path>]     - Start MCP server (for AI agent integration, optionally with socket)");
   console.log("");
   console.log("Global options:");
   console.log("  --index <name>             - Use custom index name (default: index)");
+  console.log("  --warm                     - Use running daemon for faster queries (requires qmd mcp --socket)");
+  console.log("  --socket <path>            - Specify socket path for warm mode or daemon");
   console.log("");
   console.log("Search options:");
   console.log("  -n <num>                   - Number of results (default: 5, or 20 for --files)");
@@ -2428,6 +2646,27 @@ if (import.meta.main) {
   if (!cli.command || cli.values.help) {
     showHelp();
     process.exit(cli.values.help ? 0 : 1);
+  }
+
+  // Check for warm mode
+  const supportedWarmCommands = ["search", "vsearch", "query", "get", "multi-get", "status"];
+  const isWarm = cli.values.warm || process.env.QMD_WARM === "1";
+
+  if (isWarm && supportedWarmCommands.includes(cli.command)) {
+    // Attempt warm execution
+    const socketPath = cli.values.socket as string | undefined;
+    // Pass values explicitly by attaching to opts (hacky but effective for now)
+    const extendedOpts = { ...cli.opts, values: cli.values };
+    const connected = await runWarmCommand(cli.command, cli.query, cli.args, extendedOpts, socketPath);
+
+    if (connected) {
+      // runWarmCommand exits process on success
+      process.exit(0);
+    }
+
+    // If not connected, we fall back to cold mode (logging optional debug info if we had a logger)
+    // For now, silent fallback as per requirements, unless --warm was explicitly passed, maybe we should warn?
+    // Requirement: "If daemon is unreachable, fall back silently to normal cold execution"
   }
 
   switch (cli.command) {
@@ -2652,7 +2891,8 @@ if (import.meta.main) {
 
     case "mcp": {
       const { startMcpServer } = await import("./mcp.js");
-      await startMcpServer();
+      // Pass socket path from CLI args
+      await startMcpServer({ socketPath: cli.values.socket as string });
       break;
     }
 
