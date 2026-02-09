@@ -104,6 +104,49 @@ Or configure MCP manually in `~/.claude/settings.json`:
 }
 ```
 
+### Warm Mode (Daemon)
+
+For faster search response times, you can run QMD as a background daemon (MCP server) and connect to it. This avoids loading the embedding model on every command.
+
+1. **Start the daemon:**
+   ```sh
+   qmd mcp --socket /tmp/qmd.sock &
+   ```
+
+2. **Query in warm mode:**
+   ```sh
+   qmd query "search term" --warm --socket /tmp/qmd.sock
+   ```
+
+   Supported commands: `search`, `vsearch`, `query`, `get`, `multi-get`, `status`.
+
+3. **Environment Variables:**
+   Set these to avoid typing flags every time:
+   ```sh
+   export QMD_SOCKET=/tmp/qmd.sock
+   export QMD_WARM=1
+   ```
+
+   Then just run:
+   ```sh
+   qmd query "search term"
+   ```
+
+**Systemd Service Example:**
+
+```ini
+[Unit]
+Description=QMD MCP Server
+
+[Service]
+# Adjust paths as needed
+ExecStart=/home/user/.bun/bin/bun /path/to/qmd/src/qmd.ts mcp --socket /run/user/1000/qmd.sock
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
 ## Architecture
 
 ```
